@@ -1,4 +1,4 @@
-use crate::runtime::AppState;
+use crate::{runtime::AppState, settings::WifiDirectMode};
 use anyhow::{bail, Context, Result};
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -19,7 +19,7 @@ type Close = unsafe extern "system" fn(isize) -> u32;
 type Notify = unsafe extern "system" fn(GUID, u32, *const u8) -> u32;
 
 pub struct Advertisement {
-    pub publisher: WiFiDirectAdvertisementPublisher,
+    publisher: Option<WiFiDirectAdvertisementPublisher>,
     pub listener: WiFiDirectConnectionListener,
     module: HMODULE,
     close: Close,
@@ -33,17 +33,7 @@ pub struct Advertisement {
 impl Advertisement {
     pub fn new(state: Arc<AppState>) -> Result<Self> {
         unsafe {
-            let publisher = WiFiDirectAdvertisementPublisher::new()?;
             let listener = WiFiDirectConnectionListener::new()?;
-            // Let the phone run standard group-owner negotiation, as the Windows
-            // receiver does. Some drivers (Qualcomm FastConnect on Windows on ARM)
-            // stall pairing when the phone must join a standing autonomous group.
-            publisher
-                .Advertisement()?
-                .SetIsAutonomousGroupOwnerEnabled(false)?;
-            publisher.Advertisement()?.SetListenStateDiscoverability(
-                WiFiDirectAdvertisementListenStateDiscoverability::Normal,
-            )?;
             let module = LoadLibraryW(w!("wlanapi.dll"))?;
             let functions = (|| -> Result<(Open, Close, Notify)> {
                 let open = GetProcAddress(module, s!("WFDOpenHandle"))
@@ -74,7 +64,7 @@ impl Advertisement {
                 bail!("Windows could not open Miracast (error {result})");
             }
             Ok(Self {
-                publisher,
+                publisher: None,
                 listener,
                 module,
                 close,
@@ -86,16 +76,81 @@ impl Advertisement {
             })
         }
     }
-    pub fn start(&mut self) -> Result<()> {
-        self.publisher
+    pub fn start(&mut self, preferred: WifiDirectMode) -> Result<WifiDirectMode> {
+        let mode = match self.start_publisher(preferred) {
+            Ok(()) => preferred,
+            Err(error)
+                if preferred == WifiDirectMode::PcHosted
+                    && self.state.running.load(Ordering::Acquire) =>
+            {
+                self.state.log(format!(
+                    "Could not host Wi-Fi Direct: {error:#}; restoring Windows negotiation"
+                ));
+                self.stop_publisher()?;
+                self.start_publisher(WifiDirectMode::Negotiated)?;
+                WifiDirectMode::Negotiated
+            }
+            Err(error) => return Err(error),
+        };
+        self.command(0, 0, 7236)?;
+        self.enabled = true;
+        self.command(3, 1, 0)?;
+        self.sink = true;
+        self.state.log(format!(
+            "Windows-native Miracast advertisement is active (Wi-Fi Direct: {mode:?})"
+        ));
+        Ok(mode)
+    }
+    pub fn pause_sink(&mut self) -> Result<()> {
+        // Withdraw only the Miracast advertisement. Stopping the publisher
+        // itself could tear down the group carrying the active phone.
+        if self.sink {
+            self.command(3, 0, 0)?;
+            self.sink = false;
+        }
+        if self.enabled {
+            self.command(1, 0, 0)?;
+            self.enabled = false;
+        }
+        Ok(())
+    }
+    pub fn is_active(&self) -> Result<bool> {
+        match &self.publisher {
+            Some(publisher) => {
+                Ok(self.sink
+                    && publisher.Status()? == WiFiDirectAdvertisementPublisherStatus::Started)
+            }
+            None => Ok(false),
+        }
+    }
+    fn configured_publisher(mode: WifiDirectMode) -> Result<WiFiDirectAdvertisementPublisher> {
+        let publisher = WiFiDirectAdvertisementPublisher::new()?;
+        let advertisement = publisher.Advertisement()?;
+        advertisement.SetIsAutonomousGroupOwnerEnabled(mode == WifiDirectMode::PcHosted)?;
+        // An autonomous group advertises on its own channel. Also advertising
+        // the standalone device can invite a reconnect to a different group.
+        if mode == WifiDirectMode::Negotiated {
+            advertisement.SetListenStateDiscoverability(
+                WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+            )?;
+        }
+        Ok(publisher)
+    }
+    fn start_publisher(&mut self, mode: WifiDirectMode) -> Result<()> {
+        if !self.state.running.load(Ordering::Acquire) {
+            bail!("The receiver was stopped");
+        }
+        let publisher = Self::configured_publisher(mode)?;
+        publisher
             .Start()
             .context("Windows could not start Wi-Fi Direct. Check that Wi-Fi is on")?;
+        let publisher = self.publisher.insert(publisher);
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if !self.state.running.load(Ordering::Acquire) {
                 bail!("The receiver was stopped");
             }
-            match self.publisher.Status()? {
+            match publisher.Status()? {
                 WiFiDirectAdvertisementPublisherStatus::Started => break,
                 WiFiDirectAdvertisementPublisherStatus::Aborted => {
                     bail!("Wi-Fi Direct could not start. Turn on Wi-Fi and close other wireless-display receivers.");
@@ -107,12 +162,29 @@ impl Advertisement {
             }
             thread::sleep(Duration::from_millis(40));
         }
-        self.command(0, 0, 7236)?;
-        self.enabled = true;
-        self.command(3, 1, 0)?;
-        self.sink = true;
-        self.state
-            .log("Windows-native Miracast advertisement is active");
+        Ok(())
+    }
+    fn stop_publisher(&mut self) -> Result<()> {
+        let Some(publisher) = self.publisher.take() else {
+            return Ok(());
+        };
+        let stopped = |status| {
+            matches!(
+                status,
+                WiFiDirectAdvertisementPublisherStatus::Stopped
+                    | WiFiDirectAdvertisementPublisherStatus::Aborted
+            )
+        };
+        if !stopped(publisher.Status()?) {
+            publisher.Stop()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while self.state.running.load(Ordering::Acquire) && !stopped(publisher.Status()?) {
+                if Instant::now() >= deadline {
+                    bail!("Windows did not stop Wi-Fi Direct in time. Retry the receiver.");
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
         Ok(())
     }
     fn command(&self, command: u32, role: u32, port: u32) -> Result<()> {
@@ -147,7 +219,7 @@ impl Drop for Advertisement {
                     .log(format!("Could not stop Miracast provider: {e}"));
             }
         }
-        if let Err(e) = self.publisher.Stop() {
+        if let Err(e) = self.stop_publisher() {
             self.state.log(format!("Could not stop Wi-Fi Direct: {e}"));
         }
         unsafe {
@@ -158,5 +230,30 @@ impl Drop for Advertisement {
             }
             let _ = FreeLibrary(self.module);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    #[test]
+    fn hosted_groups_do_not_also_advertise_a_standalone_device() -> Result<()> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        let [hosted, negotiated] =
+            [WifiDirectMode::PcHosted, WifiDirectMode::Negotiated].map(|mode| -> Result<_> {
+                let publisher = Advertisement::configured_publisher(mode)?;
+                let ad = publisher.Advertisement()?;
+                Ok((
+                    ad.IsAutonomousGroupOwnerEnabled()?,
+                    ad.ListenStateDiscoverability()?,
+                ))
+            });
+        unsafe { RoUninitialize() };
+        use WiFiDirectAdvertisementListenStateDiscoverability as Listen;
+        assert_eq!(hosted?, (true, Listen::None));
+        assert_eq!(negotiated?, (false, Listen::Intensive));
+        Ok(())
     }
 }

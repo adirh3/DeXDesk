@@ -12,3 +12,5 @@ pub mod settings;
 pub mod transport_stream;
 #[cfg(windows)]
 pub mod ui;
+#[cfg(windows)]
+mod wlan;

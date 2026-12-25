@@ -21,11 +21,11 @@ of the way.
 - Runs without installation, administrator access, phone apps, USB debugging,
   .NET, a browser engine, or a bundled FFmpeg process.
 
-**Early release:** the updated Wi-Fi Direct negotiation was verified with a
-Galaxy S22 Ultra on a Snapdragon X Elite PC (Qualcomm FastConnect 7800 Wi-Fi).
-A Galaxy Fold7 running Android 17 was tested on Windows x64 with the previous
-negotiation behavior; it has not yet been retested on this version. Other phones,
-adapters, drivers, and Windows versions may behave differently.
+**Compatibility:** Connecting and reconnecting with a PC-hosted group has
+been verified on Windows x64 with Intel Wi-Fi 7 BE201. Earlier builds also
+connected a Galaxy Fold7 running Android 17 to an x64 PC and a Galaxy S22
+Ultra to a Snapdragon X Elite PC (Qualcomm FastConnect 7800). Compatibility
+depends on the phone, Wi-Fi adapter, driver and Windows version.
 
 ## Connect in three steps
 
@@ -41,13 +41,45 @@ Windows manages activation normally, so hovering over DeXDesk won't switch
 you away from another app. Windows-key shortcuts and Alt+Tab remain local;
 **Ctrl+Alt+Esc** immediately releases input.
 
-Use the settings icon for quality, scroll speed, always-on-top, disconnect, and
-diagnostics. Quality changes apply on the next connection.
+Video starts independently of keyboard and mouse setup. If the phone opens
+its input port late, DeXDesk retries the connection while showing the picture.
+If input is unavailable or lost, the window says **View only** and video
+continues as long as the phone keeps sending it. Reconnect to restore input.
 
-The welcome screen shows whether the receiver is starting, waiting for your
-Galaxy, setting up a cast, or waiting for video. Use **Cancel connection** during
-setup or **Retry receiver** after a receiver startup error. If the cast times
-out, end it on the Galaxy and select the PC again.
+The settings icon opens quality, scroll speed, always-on-top, connection
+controls and diagnostics. Quality changes apply on the next connection.
+
+### Connecting and reconnecting
+
+When Windows delivers a request, the welcome screen and title bar show
+**Connecting to your Galaxy** and then the phone's name when available.
+Use **Cancel connection** during setup or **Retry receiver** after a startup
+error. No separate Wi-Fi Direct pairing step is needed.
+
+By default, **x64** starts a Wi-Fi Direct group on the PC and advertises
+only that group. Advertising a standalone device as well can cause the phone
+to request an old group that Windows no longer recognizes. **ARM64** starts
+with Windows and the phone negotiating who hosts the link, for compatibility
+with Qualcomm FastConnect. In this mode DeXDesk asks Windows to keep listening
+even when another app is in front.
+
+If the phone times out while DeXDesk stays on **Ready to connect**, use
+**Settings → Switch mode** while idle. This restarts the receiver using the
+other method. If you see **Ready to retry**, reopen **DeX > TV or monitor**
+on your Galaxy, wait for the PC to appear, then select it again. DeXDesk
+can also switch automatically on discovery errors or if hosting is
+unsupported. It remembers the last mode that established a Wi-Fi Direct
+link, not the network or phone identity. It does not change your Wi-Fi settings.
+
+DeXDesk pauses discovery during a cast. If the phone disconnects, it
+releases the old group and starts a fresh receiver. Wait for **Ready to
+connect** before reconnecting. If Windows stops the receiver while idle,
+DeXDesk retries a limited number of times before offering **Retry receiver**.
+
+During playback, DeXDesk requests streaming priority only on the Wi-Fi Direct
+interface and can request a fresh picture after packet loss. A quiet desktop
+doesn't end the cast. If Windows reports that the link is gone, DeXDesk
+returns to listening even if the phone never sent a disconnect message.
 
 ## Requirements and limits
 
@@ -94,9 +126,12 @@ with every Miracast source.
 | Symptom | What to check |
 |---|---|
 | PC is not listed | Enable Wi-Fi, close other receivers, and check Wi-Fi Direct driver support. Use **Retry receiver** if DeXDesk reports a startup error. |
+| PC is listed but the screen stays on **Ready to connect** | Check **Settings → Diagnostics** for an incoming Wi-Fi Direct request. If none was logged for that attempt, Windows did not notify DeXDesk. Use **Settings → Switch mode**, then reopen the DeX display list. |
 | Another receiver is using the PC | Close Windows Wireless Display and any previous DeXDesk instance |
+| PC is listed but pairing fails (`0x80070288`) | Wait for **Ready to retry**, then select the PC again. The previous invitation cannot be reused. |
 | Cast connects without a picture | End the cast on the Galaxy and try again. Open **Settings → Diagnostics** for the connection stage and any decoder errors. |
-| Picture works but input does not | Click the actual picture, not its black borders, and keep the pointer over it |
+| Picture works but input does not | Check for **View only** in the title bar. Otherwise, click the actual picture and keep the pointer over it. |
+| Picture freezes or stays blank | **Settings → Diagnostics** shows how far setup got and, when the session ends, packet counts and how many pictures reached the screen. Check Windows' System log for wireless adapter resets at the same time. |
 | Picture is not sharp | Select the 1080p target and reconnect; the phone still controls the negotiated mode |
 | Frame rate remains 30 FPS | Check the actual selection in settings; choosing a 60 FPS target cannot force the sender |
 | Decoder is unavailable | Check that the Windows Media Feature Pack is installed on Windows N |
@@ -172,6 +207,7 @@ needed for normal use.
 |---|---|
 | `ui` | Win32 welcome screen, settings, pointer-scoped input, safe shutdown |
 | `advertise` | Wi-Fi Direct discovery and Windows Miracast provider lifecycle |
+| `wlan` | Wi-Fi Direct group health and session-scoped streaming priority |
 | `receiver` | Connection ownership, RTSP negotiation, RTP and UIBC workers |
 | `protocol` | Bounded framing, negotiated modes, packet encoding and reordering |
 | `transport_stream` | MPEG-TS / H.264 PES reassembly and loss boundaries |

@@ -2,7 +2,7 @@ use crate::{
     input::{self, Gesture},
     media::fit_rect,
     protocol,
-    runtime::{AppState, Phase, STATE_CHANGED, VIDEO_STARTED, VIDEO_STOPPED},
+    runtime::{AppState, Phase, PhoneInput, STATE_CHANGED, VIDEO_STARTED, VIDEO_STOPPED},
     settings::{self, Quality},
 };
 use anyhow::Result;
@@ -35,6 +35,7 @@ const CANCEL: usize = 103;
 const LOG: usize = 104;
 const DISCONNECT: usize = 105;
 const CONNECTION_ACTION: usize = 106;
+const SWITCH_MODE: usize = 107;
 const TICK: usize = 1;
 const HEALTH: usize = 2;
 const TBM_GETPOS: u32 = WM_USER;
@@ -46,6 +47,10 @@ const STATUS_PANEL: COLORREF = COLORREF(0x00282019);
 const WHITE: COLORREF = COLORREF(0x00f6f2ec);
 const MUTED: COLORREF = COLORREF(0x00b8a89a);
 const ACCENT: COLORREF = COLORREF(0x00ffcf91);
+
+fn connecting_to(name: Option<&str>) -> String {
+    format!("Connecting to {}", name.unwrap_or("your Galaxy"))
+}
 
 struct App {
     state: Arc<AppState>,
@@ -59,6 +64,7 @@ struct App {
     top: Cell<HWND>,
     information: Cell<HWND>,
     disconnect_button: Cell<HWND>,
+    switch_mode_button: Cell<HWND>,
     regular: Cell<HFONT>,
     title: Cell<HFONT>,
     icon: Cell<HFONT>,
@@ -91,6 +97,7 @@ impl App {
             top: Cell::new(HWND::default()),
             information: Cell::new(HWND::default()),
             disconnect_button: Cell::new(HWND::default()),
+            switch_mode_button: Cell::new(HWND::default()),
             regular: Cell::new(HFONT::default()),
             title: Cell::new(HFONT::default()),
             icon: Cell::new(HFONT::default()),
@@ -162,7 +169,7 @@ impl App {
     fn point(&self, x: i32, y: i32) -> Option<(u16, u16)> {
         if !self.is_foreground()
             || !self.state.live.load(Ordering::Acquire)
-            || self.state.input.lock().unwrap().is_none()
+            || !self.state.input.lock().unwrap().is_ready()
         {
             return None;
         }
@@ -237,7 +244,10 @@ impl App {
         self.contacts(events);
     }
     fn key(&self, vk: u32, lparam: LPARAM, down: bool) -> bool {
-        if !self.hovered.get() || !self.is_foreground() {
+        if !self.hovered.get()
+            || !self.is_foreground()
+            || !self.state.input.lock().unwrap().is_ready()
+        {
             return false;
         }
         unsafe {
@@ -322,7 +332,7 @@ impl App {
             self.scale(36),
             SWP_NOACTIVATE,
         );
-        let _ = InvalidateRect(self.video.get(), None, false);
+        let _ = InvalidateRect(self.parent.get(), None, false);
     }
     fn welcome_origin(&self, rect: RECT) -> (i32, i32) {
         let margin = self.scale(36);
@@ -335,13 +345,17 @@ impl App {
         let active = self.state.session_active.load(Ordering::Acquire)
             && !self.state.disconnect.load(Ordering::Acquire);
         let live = self.state.live.load(Ordering::Acquire);
-        let unavailable = matches!(*self.state.phase.lock().unwrap(), Phase::ReceiverUnavailable(_));
+        let phase = self.state.phase.lock().unwrap().clone();
+        let unavailable = matches!(phase, Phase::ReceiverUnavailable(_));
         let action = self.connection_action.get();
         if !closing && (unavailable || active && !live) {
             let (label, enabled) = if unavailable {
                 (
                     w!("Retry receiver"),
-                    self.worker.borrow().as_ref().is_some_and(|worker| worker.is_finished()),
+                    self.worker
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|worker| worker.is_finished()),
                 )
             } else {
                 (w!("Cancel connection"), true)
@@ -357,6 +371,10 @@ impl App {
         }
         if !self.dialog.get().is_invalid() {
             let _ = EnableWindow(self.disconnect_button.get(), active && !closing);
+            let _ = EnableWindow(
+                self.switch_mode_button.get(),
+                !closing && !active && phase.can_switch_mode(),
+            );
             let value = wide(&self.connection_info());
             let _ = SetWindowTextW(self.information.get(), PCWSTR(value.as_ptr()));
         }
@@ -365,15 +383,23 @@ impl App {
         self.release();
         self.state.disconnect.store(true, Ordering::Release);
         self.update_connection_controls();
-        let _ = InvalidateRect(self.video.get(), None, false);
+        let _ = InvalidateRect(self.parent.get(), None, false);
     }
     unsafe fn connection_action(&self) {
         if self.closing.get() {
             return;
         }
-        let unavailable = matches!(*self.state.phase.lock().unwrap(), Phase::ReceiverUnavailable(_));
+        let unavailable = matches!(
+            *self.state.phase.lock().unwrap(),
+            Phase::ReceiverUnavailable(_)
+        );
         if unavailable {
-            if !self.worker.borrow().as_ref().is_some_and(|worker| worker.is_finished()) {
+            if !self
+                .worker
+                .borrow()
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+            {
                 return;
             }
             if let Some(worker) = self.worker.borrow_mut().take() {
@@ -404,19 +430,46 @@ impl App {
             let busy = self.state.session_active.load(Ordering::Acquire);
             let cancelled = busy && self.state.disconnect.load(Ordering::Acquire);
             let error = matches!(phase, Phase::Error(_) | Phase::ReceiverUnavailable(_));
+            let connecting;
             let (status, detail) = if self.closing.get() || cancelled {
                 ("Disconnecting", "Windows is closing the connection.".into())
             } else {
                 match phase {
-                    Phase::Preview => ("Preview", "The wireless receiver is paused in preview mode.".into()),
-                    Phase::Starting => ("Starting receiver", "Waiting for Windows to start Wi-Fi Direct.".into()),
-                    Phase::Ready => ("Ready to connect", "Keep Wi-Fi on and select this PC on your Galaxy.".into()),
-                    Phase::Connecting(name) => ("Connecting", format!("Setting up the wireless connection with {name}.")),
+                    Phase::Preview => (
+                        "Preview",
+                        "The wireless receiver is paused in preview mode.".into(),
+                    ),
+                    Phase::Starting => (
+                        "Starting receiver",
+                        "Waiting for Windows to start Wi-Fi Direct.".into(),
+                    ),
+                    Phase::Ready => (
+                        "Ready to connect",
+                        "Waiting for a request. Select this PC on your Galaxy.".into(),
+                    ),
+                    Phase::ReadyToRetry => (
+                        "Ready to retry",
+                        "Reopen DeX on your Galaxy, wait for this PC to appear, then select it again.".into(),
+                    ),
+                    Phase::SwitchingMode => (
+                        "Switching connection mode",
+                        "Waiting for Windows to restart Wi-Fi Direct.".into(),
+                    ),
+                    Phase::Connecting(name) => {
+                        connecting = connecting_to(name.as_deref());
+                        (
+                            connecting.as_str(),
+                            "Windows is setting up Wi-Fi Direct. If prompted, confirm only your phone.".into(),
+                        )
+                    }
                     Phase::Negotiating => (
                         "Setting up the cast",
                         "Wi-Fi Direct connected. Waiting for the phone to agree on video and input.".into(),
                     ),
-                    Phase::WaitingForVideo => ("Waiting for video", "The phone connected. Waiting for the first picture.".into()),
+                    Phase::WaitingForVideo => (
+                        "Waiting for video",
+                        "The phone connected. Waiting for the first picture.".into(),
+                    ),
                     Phase::ReceiverUnavailable(message) => ("Receiver unavailable", message),
                     Phase::Error(message) => ("Connection interrupted", message),
                 }
@@ -454,7 +507,7 @@ impl App {
                     right: x + width - inset,
                     bottom: y + self.scale(100),
                 },
-                DT_LEFT | DT_SINGLELINE,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             text(
                 dc,
@@ -683,6 +736,19 @@ impl App {
             self.state.session_active.load(Ordering::Acquire)
                 && !self.state.disconnect.load(Ordering::Acquire),
         );
+        let switch_mode = control(
+            w!("BUTTON"),
+            "Switch mode",
+            WS_TABSTOP,
+            268,
+            316,
+            146,
+            30,
+            SWITCH_MODE,
+        );
+        self.switch_mode_button.set(switch_mode);
+        let can_switch = self.state.phase.lock().unwrap().can_switch_mode();
+        let _ = EnableWindow(switch_mode, can_switch);
         control(w!("BUTTON"), "Cancel", WS_TABSTOP, 222, 366, 90, 32, CANCEL);
         control(
             w!("BUTTON"),
@@ -698,9 +764,15 @@ impl App {
     fn connection_info(&self) -> String {
         if self.state.live.load(Ordering::Acquire) {
             if let Some(mode) = self.mode() {
-                let backend = self.state.backend.lock().unwrap();
+                let detail = match &*self.state.input.lock().unwrap() {
+                    PhoneInput::Connecting => "Connecting keyboard and mouse...".to_owned(),
+                    PhoneInput::Offline => {
+                        "View only. Reconnect for keyboard and mouse.".to_owned()
+                    }
+                    PhoneInput::Ready { .. } => self.state.backend.lock().unwrap().clone(),
+                };
                 return format!(
-                    "{} × {} · {} FPS selected · {:.1} decoded\n{backend}",
+                    "{} × {} · {} FPS selected · {:.1} decoded\n{detail}",
                     mode.width,
                     mode.height,
                     mode.fps,
@@ -712,11 +784,17 @@ impl App {
         match &*phase {
             Phase::Preview => "Preview mode".into(),
             Phase::Starting => "Starting receiver…".into(),
-            Phase::Ready => "Ready for wireless DeX".into(),
+            Phase::Ready => {
+                "Ready for wireless DeX. If your phone times out, try Switch mode.".into()
+            }
+            Phase::ReadyToRetry => "Ready to retry. Select this PC again on your Galaxy.".into(),
+            Phase::SwitchingMode => "Switching Wi-Fi Direct mode…".into(),
             Phase::Connecting(_) => "Setting up the wireless connection…".into(),
             Phase::Negotiating => "Negotiating video and input…".into(),
             Phase::WaitingForVideo => "Waiting for the first picture…".into(),
-            Phase::ReceiverUnavailable(_) => "Receiver unavailable. Close Settings to retry.".into(),
+            Phase::ReceiverUnavailable(_) => {
+                "Receiver unavailable. Close Settings to retry.".into()
+            }
             Phase::Error(_) => "Connection interrupted. View Diagnostics for details.".into(),
         }
     }
@@ -728,17 +806,24 @@ impl App {
             2 => Quality::Hd60,
             _ => anyhow::bail!("Select a quality target"),
         };
-        let mut settings = self.state.settings.lock().unwrap().clone();
-        settings.quality = quality;
-        settings.scroll_speed =
+        let scroll_speed =
             SendMessageW(self.speed.get(), TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as u32;
-        settings.always_on_top = SendMessageW(self.top.get(), BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+        let always_on_top = SendMessageW(self.top.get(), BM_GETCHECK, WPARAM(0), LPARAM(0)).0
             == BST_CHECKED.0 as isize;
-        settings::save(&settings)?;
-        *self.state.settings.lock().unwrap() = settings.clone();
+        {
+            let mut current = self.state.settings.lock().unwrap();
+            let settings = settings::Settings {
+                quality,
+                scroll_speed,
+                always_on_top,
+                ..current.clone()
+            };
+            settings::save(&settings)?;
+            *current = settings;
+        }
         SetWindowPos(
             self.parent.get(),
-            if settings.always_on_top {
+            if always_on_top {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
@@ -940,7 +1025,7 @@ unsafe extern "system" fn main_proc(
                 WINDOW_EX_STYLE(0),
                 VIDEO_CLASS,
                 None,
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
                 1,
@@ -999,15 +1084,27 @@ unsafe extern "system" fn main_proc(
             ) {
                 Ok(action) => {
                     app.connection_action.set(action);
-                    SendMessageW(action, WM_SETFONT, WPARAM(app.regular.get().0 as usize), LPARAM(0));
+                    SendMessageW(
+                        action,
+                        WM_SETFONT,
+                        WPARAM(app.regular.get().0 as usize),
+                        LPARAM(0),
+                    );
                 }
                 Err(error) => {
-                    app.state.log(format!("Could not create the connection button: {error}"));
+                    app.state
+                        .log(format!("Could not create the connection button: {error}"));
                     return LRESULT(-1);
                 }
             }
             app.layout();
             SetTimer(window, HEALTH, 1000, None);
+            LRESULT(0)
+        }
+        // Flip-model presentation permanently takes over the child HWND.
+        // GDI must paint the welcome screen on a different surface.
+        WM_PAINT => {
+            app.welcome(window);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1016,7 +1113,12 @@ unsafe extern "system" fn main_proc(
         }
         WM_DPICHANGED => {
             app.fonts();
-            SendMessageW(app.connection_action.get(), WM_SETFONT, WPARAM(app.regular.get().0 as usize), LPARAM(1));
+            SendMessageW(
+                app.connection_action.get(),
+                WM_SETFONT,
+                WPARAM(app.regular.get().0 as usize),
+                LPARAM(1),
+            );
             let rect = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
                 window,
@@ -1100,13 +1202,53 @@ unsafe extern "system" fn main_proc(
             LRESULT(0)
         }
         STATE_CHANGED | VIDEO_STARTED | VIDEO_STOPPED => {
-            if message == VIDEO_STOPPED {
+            let live = app.state.live.load(Ordering::Acquire);
+            if message == VIDEO_STARTED || message == VIDEO_STOPPED {
+                let visibility = if live { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                if let Err(error) = SetWindowPos(
+                    app.video.get(),
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | visibility,
+                ) {
+                    app.state
+                        .log(format!("Could not update video visibility: {error}"));
+                }
+            }
+            let connecting;
+            let (title, ready) = if live {
+                match &*app.state.input.lock().unwrap() {
+                    PhoneInput::Connecting => (w!("DeXDesk - Connecting input"), false),
+                    PhoneInput::Offline => (w!("DeXDesk - View only"), false),
+                    PhoneInput::Ready { .. } => (w!("DeXDesk"), true),
+                }
+            } else {
+                let phase = app.state.phase.lock().unwrap();
+                let title = match &*phase {
+                    Phase::Connecting(name) => {
+                        connecting = wide(&format!("DeXDesk - {}", connecting_to(name.as_deref())));
+                        PCWSTR(connecting.as_ptr())
+                    }
+                    _ => w!("DeXDesk"),
+                };
+                (title, false)
+            };
+            if let Err(error) = SetWindowTextW(window, title) {
+                app.state
+                    .log(format!("Could not update window title: {error}"));
+            }
+            if !ready || message == VIDEO_STOPPED {
                 app.release();
+            }
+            if message == VIDEO_STOPPED {
                 app.last_frames.set(0);
                 app.fps.set(0.0);
             }
             app.update_connection_controls();
-            let _ = InvalidateRect(app.video.get(), None, false);
+            let _ = InvalidateRect(window, None, false);
             LRESULT(0)
         }
         WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => {
@@ -1140,7 +1282,7 @@ unsafe extern "system" fn main_proc(
                 app.state.disconnect.store(true, Ordering::Release);
                 let _ = EnableWindow(app.gear.get(), false);
                 app.update_connection_controls();
-                let _ = InvalidateRect(app.video.get(), None, false);
+                let _ = InvalidateRect(window, None, false);
             }
             LRESULT(0)
         }
@@ -1166,10 +1308,6 @@ unsafe extern "system" fn video_proc(
     let x = (lparam.0 & 0xffff) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
     match message {
-        WM_PAINT => {
-            app.welcome(window);
-            LRESULT(0)
-        }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEMOVE => {
             app.hover(x, y);
@@ -1269,6 +1407,13 @@ unsafe extern "system" fn settings_proc(
                 DISCONNECT => {
                     app.cancel_connection();
                     app.close_settings();
+                }
+                SWITCH_MODE => {
+                    if app.state.request_mode_switch() {
+                        app.update_connection_controls();
+                    } else {
+                        app.message("Wait for the receiver to be idle before switching modes.");
+                    }
                 }
                 _ => {}
             }

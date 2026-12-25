@@ -28,10 +28,30 @@ impl Quality {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiDirectMode {
+    // Keep negotiation on ARM64: some FastConnect adapters stall on a standing group.
+    #[cfg_attr(not(target_arch = "x86_64"), default)]
+    Negotiated,
+    #[cfg_attr(target_arch = "x86_64", default)]
+    PcHosted,
+}
+
+impl WifiDirectMode {
+    pub fn alternate(self) -> Self {
+        match self {
+            Self::Negotiated => Self::PcHosted,
+            Self::PcHosted => Self::Negotiated,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub quality: Quality,
+    pub wifi_direct_mode: WifiDirectMode,
     pub scroll_speed: u32,
     pub always_on_top: bool,
     pub window_width: i32,
@@ -42,6 +62,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             quality: Quality::FullHd60,
+            wifi_direct_mode: WifiDirectMode::default(),
             scroll_speed: 60,
             always_on_top: false,
             window_width: 1100,
@@ -94,6 +115,19 @@ pub fn save(settings: &Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wireless_mode_is_compatible_with_existing_settings() {
+        let mut settings: Settings = serde_json::from_str(r#"{"quality":"hd60"}"#).unwrap();
+        assert_eq!(settings.wifi_direct_mode, WifiDirectMode::default());
+        settings.wifi_direct_mode = settings.wifi_direct_mode.alternate();
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.wifi_direct_mode, settings.wifi_direct_mode);
+        assert_eq!(restored.quality, Quality::Hd60);
+        assert!(serde_json::from_str::<Settings>(r#"{"wifi_direct_mode":"invalid"}"#).is_err());
+    }
+
     #[test]
     fn target_does_not_remove_compatible_lower_refresh_mode() {
         let fields: Vec<_> = Quality::FullHd60.formats().split_whitespace().collect();
